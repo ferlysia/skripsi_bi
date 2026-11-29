@@ -283,12 +283,11 @@ def load_data():
 
 
 @st.cache_data
-def hitung_evaluasi_k(df_source, tanggal_potret):
-    sub = df_source[df_source['nama_segmen'].isin(URUTAN_SEGMEN)].copy()
-    if tanggal_potret != "Semua Potret":
-        sub = sub[sub['tanggal_potret'] == tanggal_potret].copy()
-
-    sub = sub.dropna(subset=['recency_hari', 'frequency_transaksi', 'monetary_nilai'])
+def hitung_evaluasi_keseluruhan(df_source):
+    """Menghitung WCSS (Elbow) dan Silhouette Score secara keseluruhan untuk k = 2..6."""
+    sub = df_source[df_source['nama_segmen'].isin(URUTAN_SEGMEN)].dropna(
+        subset=['recency_hari', 'frequency_transaksi', 'monetary_nilai']
+    ).copy()
     if len(sub) < 4:
         return pd.DataFrame(columns=["k", "wcss", "silhouette"])
 
@@ -304,9 +303,11 @@ def hitung_evaluasi_k(df_source, tanggal_potret):
     for k in range(2, max_k + 1):
         km = KMeans(n_clusters=k, random_state=42, n_init=10)
         labels = km.fit_predict(X_scaled)
-        wcss = float(km.inertia_)
-        sil = float(silhouette_score(X_scaled, labels))
-        rows.append({"k": k, "wcss": wcss, "silhouette": sil})
+        rows.append({
+            "k": int(k),
+            "wcss": float(km.inertia_),
+            "silhouette": float(silhouette_score(X_scaled, labels))
+        })
 
     return pd.DataFrame(rows)
 
@@ -393,7 +394,7 @@ def show_rincian_pelanggan():
 
 
 # ==========================================
-# BLOK 2B: HALAMAN METHOD KHUSUS ADMIN
+# BLOK 2B: HALAMAN METHOD KHUSUS ADMIN (KESELURUHAN)
 # ==========================================
 def show_method_page():
     if st.session_state.role != "admin":
@@ -403,24 +404,20 @@ def show_method_page():
     nav_l, nav_r = st.columns([4, 1])
     with nav_l:
         st.markdown("### Method: Elbow, Silhouette, RFM & K-Means Centroid")
-        st.markdown("<p style='color: #64748b; margin-top: -10px;'>Visualisasi evaluasi klaster, profil RFM, dan posisi centroid tiap segmen (Khusus Admin).</p>", unsafe_allow_html=True)
+        st.markdown("<p style='color: #64748b; margin-top: -10px;'>Ringkasan keseluruhan metode evaluasi klaster, profil RFM, dan centroid segmen.</p>", unsafe_allow_html=True)
     with nav_r:
         if st.button("Kembali ke Dashboard", use_container_width=True):
             st.session_state.page = "dashboard"
             st.rerun()
 
-    potret_opts = ["Semua Potret"] + list(sorted(df['tanggal_potret'].unique(), reverse=True))
-    pilih_potret = st.selectbox("Pilih Potret Snapshot", potret_opts, key="method_potret")
+    df_all = df[df['nama_segmen'].isin(URUTAN_SEGMEN)].dropna(
+        subset=['recency_hari', 'frequency_transaksi', 'monetary_nilai']
+    ).copy()
 
-    df_sub = df[df['nama_segmen'].isin(URUTAN_SEGMEN)].copy()
-    if pilih_potret != "Semua Potret":
-        df_sub = df_sub[df_sub['tanggal_potret'] == pilih_potret].copy()
-    df_sub = df_sub.dropna(subset=['recency_hari', 'frequency_transaksi', 'monetary_nilai'])
-
-    # --- Baris 1: Grafik Elbow & Silhouette ---
+    # --- 1. GRAFIK ELBOW & SILHOUETTE + TABEL NILAI PER k ---
     st.markdown('<div class="zone-card">', unsafe_allow_html=True)
-    st.markdown('<div class="zone-title">1. Evaluasi Jumlah Klaster (Elbow & Silhouette)</div>', unsafe_allow_html=True)
-    eval_df = hitung_evaluasi_k(df, pilih_potret)
+    st.markdown('<div class="zone-title">1. Elbow & Silhouette Score (Keseluruhan)</div>', unsafe_allow_html=True)
+    eval_df = hitung_evaluasi_keseluruhan(df_all)
     if not eval_df.empty:
         c_el, c_si = st.columns(2)
         with c_el:
@@ -437,7 +434,7 @@ def show_method_page():
                 title="Elbow Curve (WCSS)",
                 xaxis_title="Jumlah Klaster (k)",
                 yaxis_title="WCSS",
-                height=300,
+                height=290,
                 margin=dict(t=40, b=20, l=20, r=20),
                 plot_bgcolor="#fff7ed",
                 paper_bgcolor="#ffffff"
@@ -458,24 +455,32 @@ def show_method_page():
                 title="Silhouette Score per k",
                 xaxis_title="Jumlah Klaster (k)",
                 yaxis_title="Silhouette Score",
-                height=300,
+                height=290,
                 margin=dict(t=40, b=20, l=20, r=20),
                 plot_bgcolor="#eff6ff",
                 paper_bgcolor="#ffffff"
             )
             st.plotly_chart(fig_sil, use_container_width=True)
+
+        tabel_k = pd.DataFrame({
+            "Klaster (k)": eval_df["k"].apply(lambda x: f"k = {int(x)}"),
+            "Nilai Elbow (WCSS)": eval_df["wcss"].map(lambda x: f"{x:,.2f}"),
+            "Nilai Silhouette": eval_df["silhouette"].map(lambda x: f"{x:.4f}")
+        })
+        st.dataframe(tabel_k, use_container_width=True, hide_index=True)
     else:
-        st.info("Data belum mencukupi untuk menghitung grafik Elbow & Silhouette.")
+        st.info("Data belum mencukupi untuk evaluasi klaster.")
     st.markdown('</div>', unsafe_allow_html=True)
 
-    # --- Baris 2: Grafik RFM per Segmen ---
+    # --- 2. GRAFIK RFM KESELURUHAN + TABEL PROFIL RFM ---
     st.markdown('<div class="zone-card">', unsafe_allow_html=True)
-    st.markdown('<div class="zone-title">2. Profil RFM per Segmen (Recency, Frequency, Monetary)</div>', unsafe_allow_html=True)
-    if not df_sub.empty:
-        rfm_agg = df_sub.groupby("nama_segmen", as_index=False).agg(
+    st.markdown('<div class="zone-title">2. Profil RFM per Segmen (Keseluruhan)</div>', unsafe_allow_html=True)
+    if not df_all.empty:
+        rfm_agg = df_all.groupby("nama_segmen", as_index=False).agg(
             avg_recency=("recency_hari", "mean"),
             avg_frequency=("frequency_transaksi", "mean"),
-            avg_monetary_jt=("monetary_nilai", lambda s: float(s.mean() / 1_000_000))
+            avg_monetary_jt=("monetary_nilai", lambda s: float(s.mean() / 1_000_000)),
+            total_monetary=("monetary_nilai", "sum")
         )
         rfm_agg["_ord"] = rfm_agg["nama_segmen"].map(RANK_SEGMEN).fillna(99)
         rfm_agg = rfm_agg.sort_values("_ord")
@@ -488,7 +493,7 @@ def show_method_page():
                 category_orders={"nama_segmen": URUTAN_SEGMEN},
                 text_auto=".1f", title="Rata-rata Recency (Hari)"
             )
-            fig_r.update_layout(showlegend=False, height=280, margin=dict(t=40, b=20, l=15, r=15), xaxis_title="", yaxis_title="Hari")
+            fig_r.update_layout(showlegend=False, height=270, margin=dict(t=40, b=20, l=15, r=15), xaxis_title="", yaxis_title="Hari")
             st.plotly_chart(fig_r, use_container_width=True)
 
         with r2:
@@ -498,7 +503,7 @@ def show_method_page():
                 category_orders={"nama_segmen": URUTAN_SEGMEN},
                 text_auto=".1f", title="Rata-rata Frequency (Faktur)"
             )
-            fig_f.update_layout(showlegend=False, height=280, margin=dict(t=40, b=20, l=15, r=15), xaxis_title="", yaxis_title="Faktur")
+            fig_f.update_layout(showlegend=False, height=270, margin=dict(t=40, b=20, l=15, r=15), xaxis_title="", yaxis_title="Faktur")
             st.plotly_chart(fig_f, use_container_width=True)
 
         with r3:
@@ -508,21 +513,33 @@ def show_method_page():
                 category_orders={"nama_segmen": URUTAN_SEGMEN},
                 text_auto=".1f", title="Rata-rata Monetary (Juta Rp)"
             )
-            fig_m.update_layout(showlegend=False, height=280, margin=dict(t=40, b=20, l=15, r=15), xaxis_title="", yaxis_title="Juta Rp")
+            fig_m.update_layout(showlegend=False, height=270, margin=dict(t=40, b=20, l=15, r=15), xaxis_title="", yaxis_title="Juta Rp")
             st.plotly_chart(fig_m, use_container_width=True)
+
+        tabel_rfm = pd.DataFrame({
+            "Segmen": rfm_agg["nama_segmen"],
+            "Rata-rata Recency (Hari)": rfm_agg["avg_recency"].map(lambda x: f"{x:.1f}"),
+            "Rata-rata Frequency": rfm_agg["avg_frequency"].map(lambda x: f"{x:.1f}"),
+            "Rata-rata Monetary": rfm_agg["total_monetary"].div(
+                rfm_agg["nama_segmen"].map(df_all["nama_segmen"].value_counts())
+            ).apply(format_rupiah_id),
+        })
+        st.dataframe(tabel_rfm, use_container_width=True, hide_index=True)
     else:
-        st.info("Tidak ada data RFM untuk potret ini.")
+        st.info("Tidak ada data RFM.")
     st.markdown('</div>', unsafe_allow_html=True)
 
-    # --- Baris 3: Grafik K-Means & Centroid ---
+    # --- 3. GRAFIK K-MEANS & CENTROID KESELURUHAN + TABEL CENTROID ---
     st.markdown('<div class="zone-card">', unsafe_allow_html=True)
-    st.markdown('<div class="zone-title">3. Klasterisasi K-Means & Titik Centroid (Hijau = Inti, Merah = Rutin, Pink = Pasif)</div>', unsafe_allow_html=True)
-    if not df_sub.empty:
-        km_df = df_sub.copy()
+    st.markdown('<div class="zone-title">3. Klasterisasi K-Means & Centroid (Keseluruhan)</div>', unsafe_allow_html=True)
+    if not df_all.empty:
+        km_df = df_all.copy()
         km_df["f_log"] = np.log1p(km_df["frequency_transaksi"].clip(lower=0).astype(float))
         km_df["m_log"] = np.log1p(km_df["monetary_nilai"].clip(lower=0).astype(float))
 
         fig_km = go.Figure()
+        centroid_rows = []
+
         for seg in URUTAN_SEGMEN:
             d_seg = km_df[km_df["nama_segmen"] == seg]
             warna = WARNA_SEGMEN[seg]
@@ -533,11 +550,14 @@ def show_method_page():
                     mode="markers",
                     name=seg,
                     text=d_seg["nama_pelanggan"],
-                    marker=dict(size=9, color=warna, opacity=0.75, line=dict(color="#111827", width=0.8)),
+                    marker=dict(size=8, color=warna, opacity=0.7, line=dict(color="#111827", width=0.7)),
                     hovertemplate="<b>%{text}</b><br>Segmen: " + seg + "<br>Recency: %{x} hari<br>ln(1+M): %{y:.2f}<extra></extra>"
                 ))
-                cx = d_seg["recency_hari"].mean()
-                cy = d_seg["m_log"].mean()
+                cx = float(d_seg["recency_hari"].mean())
+                cf = float(d_seg["frequency_transaksi"].mean())
+                cm = float(d_seg["monetary_nilai"].mean())
+                cy = float(d_seg["m_log"].mean())
+
                 fig_km.add_trace(go.Scatter(
                     x=[cx],
                     y=[cy],
@@ -549,8 +569,16 @@ def show_method_page():
                     hovertemplate=f"<b>Centroid {seg}</b><br>Recency: {cx:.1f} hari<br>ln(1+M): {cy:.2f}<extra></extra>"
                 ))
 
+                centroid_rows.append({
+                    "Segmen": seg,
+                    "Centroid Recency (Hari)": f"{cx:.2f}",
+                    "Centroid Frequency": f"{cf:.2f}",
+                    "Centroid Monetary": format_rupiah_id(cm),
+                    "Centroid ln(1+M)": f"{cy:.4f}"
+                })
+
         fig_km.update_layout(
-            title="Peta Klaster K-Means & Centroid (Recency vs ln(1+Monetary))",
+            title="Peta Klaster K-Means & Centroid (Hijau = Inti, Merah = Rutin, Pink = Pasif)",
             xaxis_title="Recency (Hari)",
             yaxis_title="ln(1 + Monetary)",
             height=380,
@@ -558,8 +586,11 @@ def show_method_page():
             legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
         )
         st.plotly_chart(fig_km, use_container_width=True)
+
+        if centroid_rows:
+            st.dataframe(pd.DataFrame(centroid_rows), use_container_width=True, hide_index=True)
     else:
-        st.info("Tidak ada data untuk menampilkan grafik K-Means.")
+        st.info("Tidak ada data K-Means.")
     st.markdown('</div>', unsafe_allow_html=True)
 
 
@@ -826,15 +857,6 @@ def show_dashboard_page():
             1: "Pelanggan Inti",
             2: "Pelanggan Rutin",
             3: "Pelanggan Pasif",
-            "1": "Pelanggan Inti",
-            "2": "Pelanggan Rutin",
-            "3": "Pelanggan Pasif",
-            "1.0": "Pelanggan Inti",
-            "2.0": "Pelanggan Rutin",
-            "3.0": "Pelanggan Pasif",
-            1.0: "Pelanggan Inti",
-            2.0: "Pelanggan Rutin",
-            3.0: "Pelanggan Pasif",
             "Pelanggan Inti": "Pelanggan Inti",
             "Pelanggan Rutin": "Pelanggan Rutin",
             "Pelanggan Pasif": "Pelanggan Pasif"
