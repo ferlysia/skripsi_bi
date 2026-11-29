@@ -1,3 +1,4 @@
+import os
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -7,23 +8,28 @@ from sqlalchemy import create_engine
 # ==========================================
 # BLOK 0: KONFIGURASI HALAMAN & STATE SESI
 # ==========================================
+# Atur judul tab browser, lebar halaman penuh (wide), dan kondisi awal sidebar
 st.set_page_config(
     page_title="Dashboard Segmentasi Pelanggan | PT Tri Bangun Usaha Persada",
     layout="wide",
     initial_sidebar_state="collapsed"
 )
 
-# Inisialisasi Status Login dan Navigasi Halaman
+# Inisialisasi status login dan halaman aktif di session_state agar tidak hilang saat rerun
 if "logged_in" not in st.session_state:
     st.session_state.logged_in = False
 if "page" not in st.session_state:
     st.session_state.page = "dashboard"
 
-# Styling CSS Kustom (Padding atas ditambah agar tidak kepotong)
+# Urutan baku peringkat segmen (1=Inti, 2=Rutin, 3=Pasif) dan pemetaan ranking numeriknya
+URUTAN_SEGMEN = ["Pelanggan Inti", "Pelanggan Rutin", "Pelanggan Pasif"]
+RANK_SEGMEN = {nama: idx for idx, nama in enumerate(URUTAN_SEGMEN)}
+
+# CSS kustom untuk tampilan kartu zona, kartu KPI, badge status threshold, dan kartu login
 st.markdown("""
     <style>
         .main { background-color: #f4f6f9; }
-        .block-container { padding-top: 3rem; padding-bottom: 2rem; } /* Diperbesar dari 1.5rem jadi 3rem */
+        .block-container { padding-top: 3rem; padding-bottom: 2rem; }
         .zone-card {
             background-color: #ffffff;
             padding: 20px;
@@ -44,9 +50,9 @@ st.markdown("""
             background-color: #f8fafc;
             border: 1px solid #e2e8f0;
             border-radius: 6px;
-            padding: 10px 12px;
+            padding: 8px 10px;
             text-align: center;
-            height: 85px;
+            min-height: 105px;
         }
         .kpi-title {
             font-size: 0.7rem;
@@ -66,6 +72,26 @@ st.markdown("""
             font-weight: 600;
             margin-top: 2px;
         }
+        .kpi-thresh {
+            font-size: 0.62rem;
+            font-weight: 700;
+            margin-top: 4px;
+            padding: 2px 6px;
+            border-radius: 4px;
+            display: inline-block;
+        }
+        .status-aman {
+            background-color: #dcfce7;
+            color: #166534;
+        }
+        .status-pantau {
+            background-color: #fef3c7;
+            color: #92400e;
+        }
+        .status-kritis {
+            background-color: #fee2e2;
+            color: #991b1b;
+        }
         .login-card {
             max-width: 400px;
             margin: 5rem auto;
@@ -78,14 +104,152 @@ st.markdown("""
     </style>
 """, unsafe_allow_html=True)
 
-# Koneksi Database DWH PostgreSQL
+# Batas ambang (threshold) acuan penilaian status Aman / Pantau / Kritis untuk KPI-1 s.d. KPI-6
+THRESHOLDS = {
+    "kpi1_min_aktif": 55,
+    "kpi1_pantau_aktif": 45,
+    "kpi2_target_dominan": "Pelanggan Rutin",
+    "kpi3_min_omset_m": 100.0,
+    "kpi3_pantau_omset_m": 75.0,
+    "kpi4_min_aman_pct": 50.0,
+    "kpi4_max_aman_pct": 70.0,
+    "kpi4_max_pantau_pct": 80.0,
+    "kpi5_max_pindah": 60,
+    "kpi5_pantau_pindah": 75,
+    "kpi6_max_status": 60,
+    "kpi6_pantau_status": 75,
+}
+
+
+def format_rupiah_id(nominal):
+    """Format angka Rupiah dengan pemisah ribuan titik (gaya Indonesia)."""
+    if pd.isnull(nominal):
+        return "-"
+    s = f"{nominal:,.0f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    return f"Rp {s}"
+
+
+def format_label_juta_atau_m(nominal_rupiah):
+    """Format nilai Rupiah agar mudah dibaca: Rp ... Juta (atau Rp ... Miliar jika >= 1 miliar)."""
+    if pd.isnull(nominal_rupiah) or nominal_rupiah == 0:
+        return "Rp 0 Juta"
+    if abs(nominal_rupiah) >= 1_000_000_000:
+        nilai_m = nominal_rupiah / 1_000_000_000
+        s = f"{nilai_m:,.1f}".replace(",", "X").replace(".", ",").replace("X", ".")
+        return f"Rp {s} Miliar"
+    nilai_jt = nominal_rupiah / 1_000_000
+    s = f"{nilai_jt:,.1f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    return f"Rp {s} Juta"
+
+
+# Fungsi evaluasi threshold: semakin besar nilai semakin baik (mis. jumlah aktif & omset)
+def eval_min_threshold(val, min_aman, min_pantau):
+    if val >= min_aman:
+        return "Aman", "status-aman"
+    elif val >= min_pantau:
+        return "Pantau", "status-pantau"
+    return "Kritis", "status-kritis"
+
+
+# Fungsi evaluasi threshold: semakin kecil nilai semakin baik (mis. jumlah perubahan/status)
+def eval_max_threshold(val, max_aman, max_pantau):
+    if val <= max_aman:
+        return "Aman", "status-aman"
+    elif val <= max_pantau:
+        return "Pantau", "status-pantau"
+    return "Kritis", "status-kritis"
+
+
+# Fungsi evaluasi threshold khusus KPI-4 (porsi omset Pelanggan Inti dalam rentang aman 50-70%)
+def eval_inti_share_threshold(pct_val):
+    if THRESHOLDS["kpi4_min_aman_pct"] <= pct_val <= THRESHOLDS["kpi4_max_aman_pct"]:
+        return "Aman", "status-aman"
+    elif pct_val <= THRESHOLDS["kpi4_max_pantau_pct"]:
+        return "Pantau", "status-pantau"
+    return "Kritis", "status-kritis"
+
+
+def hitung_porsi_inti(df_subset):
+    """Menghitung persentase nilai transaksi segmen Pelanggan Inti terhadap total nilai pada df_subset."""
+    if df_subset is None or df_subset.empty:
+        return 0.0
+    total_nilai = df_subset['monetary_nilai'].sum()
+    if pd.isnull(total_nilai) or total_nilai <= 0:
+        return 0.0
+    nilai_inti = df_subset[df_subset['nama_segmen'] == 'Pelanggan Inti']['monetary_nilai'].sum()
+    if pd.isnull(nilai_inti):
+        nilai_inti = 0.0
+    return float(nilai_inti / total_nilai * 100.0)
+
+
+def urutkan_tabel_segmen(df_in):
+    """Mengurutkan baris dari segmen teratas (Pelanggan Inti -> Rutin -> Pasif), lalu nilai terbesar."""
+    if df_in.empty:
+        return df_in.copy()
+    out = df_in.copy()
+    out["_rank_seg"] = out["nama_segmen"].map(RANK_SEGMEN).fillna(99)
+    out["_sort_mon"] = out["monetary_nilai"].fillna(-1)
+    out = out.sort_values(by=["_rank_seg", "_sort_mon", "nama_pelanggan"], ascending=[True, False, True])
+    return out.drop(columns=["_rank_seg", "_sort_mon"]).reset_index(drop=True)
+
+
+def siapkan_tabel_tampilan(df_terurut):
+    """Membentuk DataFrame tampilan berkolom No di paling depan."""
+    df_display = df_terurut[[
+        'nama_pelanggan',
+        'nama_segmen',
+        'recency_hari',
+        'frequency_transaksi',
+        'monetary_nilai',
+        'status_perpindahan',
+        'jarak_ke_centroid'
+    ]].copy()
+    df_display.columns = [
+        'Nama Pelanggan',
+        'Segmen',
+        'Recency (Hari)',
+        'Frequency (Faktur)',
+        'Monetary (Rp)',
+        'Status Perpindahan',
+        'Jarak ke Centroid'
+    ]
+
+    df_display['Monetary (Rp)'] = df_display['Monetary (Rp)'].apply(format_rupiah_id)
+    df_display['Recency (Hari)'] = df_display['Recency (Hari)'].apply(lambda x: f"{int(x)}" if pd.notnull(x) else "-")
+    df_display['Frequency (Faktur)'] = df_display['Frequency (Faktur)'].apply(lambda x: f"{int(x)}" if pd.notnull(x) else "-")
+    df_display['Jarak ke Centroid'] = df_display['Jarak ke Centroid'].apply(lambda x: f"{x:.4f}" if pd.notnull(x) else "-")
+
+    df_display.insert(0, "No", range(1, len(df_display) + 1))
+    return df_display
+
+
+def render_kpi_card(title, value, sub_text, thresh_label, status_text, status_class, value_style=""):
+    """Merender kartu HTML KPI beserta nilai utama, pembanding periode lalu, dan status threshold."""
+    st.markdown(
+        f"""
+        <div class="kpi-box">
+            <div class="kpi-title">{title}</div>
+            <div class="kpi-value" style="{value_style}">{value}</div>
+            <div class="kpi-sub">{sub_text}</div>
+            <div class="kpi-thresh {status_class}">{thresh_label} • {status_text}</div>
+        </div>
+        """,
+        unsafe_allow_html=True
+    )
+
+
+# Koneksi ke Data Warehouse PostgreSQL (di-cache sebagai resource agar koneksi efisien) + fallback CSV
 DB_URL = "postgresql://kanechen@localhost:5432/dwh_tribangun"
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CSV_FALLBACK_PATH = os.path.join(BASE_DIR, "data_snapshot.csv")
+
+
 @st.cache_resource
 def get_engine():
-    return create_engine(DB_URL)
+    return create_engine(DB_URL, connect_args={"connect_timeout": 2})
 
-engine = get_engine()
 
+# Tarik data snapshot gabungan fakta + dimensi dari PostgreSQL (di-cache agar tidak query berulang tiap klik)
 @st.cache_data
 def load_data():
     query = """
@@ -110,7 +274,16 @@ def load_data():
         LEFT JOIN dim_segmen seg ON s.sk_segmen = seg.sk_segmen
         ORDER BY w.tanggal ASC, s.sk_pelanggan;
     """
-    return pd.read_sql(query, engine)
+    try:
+        engine = get_engine()
+        df_db = pd.read_sql(query, engine)
+        df_db.to_csv(CSV_FALLBACK_PATH, index=False)
+        return df_db
+    except Exception:
+        if os.path.exists(CSV_FALLBACK_PATH):
+            return pd.read_csv(CSV_FALLBACK_PATH)
+        raise
+
 
 df = load_data()
 
@@ -119,6 +292,7 @@ df = load_data()
 # BLOK 1: HALAMAN MASUK (LOGIN PAGE)
 # ==========================================
 def show_login_page():
+    """Menampilkan halaman login sebelum masuk ke dashboard utama."""
     st.markdown("<br><br>", unsafe_allow_html=True)
     col1, col2, col3 = st.columns([1, 1.2, 1])
     with col2:
@@ -142,171 +316,233 @@ def show_login_page():
 
 
 # ==========================================
-# BLOK 2: HALAMAN RINCIAN PELANGGAN
+# BLOK 2: HALAMAN RINCIAN PELANGGAN TERAMATI
 # ==========================================
 def show_rincian_pelanggan():
-    if st.button("⬅️ Kembali ke Dashboard Utama"):
+    """Menampilkan tabel lengkap pelanggan teramati dengan filter potret, segmen, dan pencarian nama."""
+    if st.button("Kembali ke Dashboard Utama"):
         st.session_state.page = "dashboard"
         st.rerun()
 
-    st.markdown("### 📋 Halaman Rincian Pelanggan & Status")
-    st.markdown("<p style='color: #64748b; margin-top: -10px;'>Menampilkan rincian metrik RFM, jarak ke centroid, dan status perpindahan per pelanggan.</p>", unsafe_allow_html=True)
+    st.markdown("###  Halaman Rincian Pelanggan Teramati & Status")
+    st.markdown("<p style='color: #64748b; margin-top: -10px;'>Menampilkan pelanggan teramati (bersegmen aktif) beserta metrik RFM, jarak ke centroid, dan status perpindahan.</p>", unsafe_allow_html=True)
 
-    query_detail = """
-        SELECT 
-            w.tanggal AS tanggal_potret,
-            p.nama_baku AS nama_pelanggan,
-            COALESCE(seg.nama_segmen, 'Tidak Hadir / Belum Hadir') AS nama_segmen,
-            s.recency AS recency_hari,
-            s.frequency AS frequency_transaksi,
-            s.monetary AS monetary_nilai,
-            s.status_perpindahan,
-            s.jarak_ke_centroid
-        FROM fact_rfm_snapshot s
-        JOIN dim_waktu w ON s.sk_waktu = w.sk_waktu
-        JOIN dim_pelanggan p ON s.sk_pelanggan = p.sk_pelanggan
-        LEFT JOIN dim_segmen seg ON s.sk_segmen = seg.sk_segmen
-        ORDER BY w.tanggal DESC, p.nama_baku;
-    """
-    df_detail = pd.read_sql(query_detail, engine)
+    # Filter hanya baris yang masuk ke segmen aktif (Pelanggan Inti, Rutin, Pasif)
+    df_teramati_all = df[df['nama_segmen'].isin(URUTAN_SEGMEN)].copy()
 
-    # Filter Tanggal dan Segmen (ditambah kolom ke-3 untuk Search Bar Rincian)
     col_f1, col_f2, col_f3 = st.columns(3)
-    tanggal_list = sorted(df_detail['tanggal_potret'].unique(), reverse=True)
-    selected_date = col_f1.selectbox("📅 Pilih Tanggal Potret", tanggal_list, key="rincian_tgl")
+    tanggal_options_rincian = ["Semua Potret"] + list(sorted(df_teramati_all['tanggal_potret'].unique(), reverse=True))
+    selected_date = col_f1.selectbox(" Pilih Tanggal Potret", tanggal_options_rincian, key="rincian_tgl")
     
-    segmen_list = ["Semua Segmen"] + list(df_detail['nama_segmen'].unique())
-    selected_seg = col_f2.selectbox("🏷️ Filter Segmen", segmen_list, key="rincian_seg")
+    segmen_list = ["Semua Segmen"] + URUTAN_SEGMEN
+    selected_seg = col_f2.selectbox(" Filter Segmen", segmen_list, key="rincian_seg")
 
-    # Fitur Search Bar di Halaman Rincian
-    search_rincian = col_f3.text_input("🔍 Cari Nama Pelanggan", "", key="search_rincian_input")
+    search_rincian = col_f3.text_input(" Cari Nama Pelanggan", "", key="search_rincian_input")
 
-    df_filtered = df_detail[df_detail['tanggal_potret'] == selected_date]
+    # Terapkan filter tanggal, segmen, dan kata kunci nama pelanggan
+    df_filtered = df_teramati_all.copy()
+    if selected_date != "Semua Potret":
+        df_filtered = df_filtered[df_filtered['tanggal_potret'] == selected_date]
     if selected_seg != "Semua Segmen":
         df_filtered = df_filtered[df_filtered['nama_segmen'] == selected_seg]
-    
     if search_rincian:
         df_filtered = df_filtered[df_filtered['nama_pelanggan'].str.contains(search_rincian, case=False, na=False)]
 
-    df_display = df_filtered[['nama_pelanggan', 'nama_segmen', 'recency_hari', 'frequency_transaksi', 'monetary_nilai', 'status_perpindahan', 'jarak_ke_centroid']].copy()
-    df_display.columns = ['Nama Pelanggan', 'Segmen', 'Recency (Hari)', 'Frequency (Faktur)', 'Monetary (Rp)', 'Status Perpindahan', 'Jarak ke Centroid']
+    df_filtered = urutkan_tabel_segmen(df_filtered)
 
-    df_display['Monetary (Rp)'] = df_display['Monetary (Rp)'].apply(lambda x: f"Rp {x:,.0f}" if pd.notnull(x) else "-")
-    df_display['Recency (Hari)'] = df_display['Recency (Hari)'].apply(lambda x: f"{int(x)}" if pd.notnull(x) else "-")
-    df_display['Frequency (Faktur)'] = df_display['Frequency (Faktur)'].apply(lambda x: f"{int(x)}" if pd.notnull(x) else "-")
-    df_display['Jarak ke Centroid'] = df_display['Jarak ke Centroid'].apply(lambda x: f"{x:.4f}" if pd.notnull(x) else "-")
+    st.caption(f"Menampilkan {len(df_filtered)} pelanggan teramati sesuai filter.")
 
-    st.dataframe(df_display, use_container_width=True, hide_index=True, height=450)
+    df_display = siapkan_tabel_tampilan(df_filtered)
+    st.dataframe(
+        df_display,
+        use_container_width=True,
+        hide_index=True,
+        height=450,
+        column_config={"No": st.column_config.NumberColumn("No", width="small")}
+    )
 
 
 # ==========================================
 # BLOK 3: HALAMAN DASHBOARD SEGMENTASI UTAMA
 # ==========================================
 def show_dashboard_page():
+    """Menampilkan dashboard utama: header navigasi, Zona 1 (KPI), Zona 2 (Grafik), dan Zona 3 (Tabel)."""
     top_col1, top_col2, top_col3 = st.columns([3, 1, 1])
     with top_col1:
-        st.markdown("### 📊 Dashboard Segmentasi Pelanggan")
-        st.markdown("<p style='color: #64748b; margin-top: -10px;'>PT Tri Bangun Usaha Persada — Analisis Perilaku & Pergerakan Pelanggan B2B</p>", unsafe_allow_html=True)
+        st.markdown("###  Dashboard Segmentasi Pelanggan")
+        st.markdown("<p style='color: #64748b; margin-top: -10px;'>PT Tri Bangun Usaha Persada</p>", unsafe_allow_html=True)
     with top_col2:
-        if st.button("📋 Buka Rincian", use_container_width=True):
+        if st.button(" Buka Rincian", use_container_width=True):
             st.session_state.page = "rincian"
             st.rerun()
     with top_col3:
-        if st.button("🔒 Keluar", use_container_width=True):
+        if st.button(" Keluar", use_container_width=True):
             st.session_state.logged_in = False
             st.rerun()
 
-    # --- ZONA 1 ---
+    # --- ZONA 1: FILTER POTRET/SEGMEN/PENCARIAN & 6 KARTU KPI ---
     st.markdown('<div class="zone-card">', unsafe_allow_html=True)
-    st.markdown('<div class="zone-title">Zona 1: Pemantauan (Indikator Kinerja Utama & Pembanding Kuartal Sebelumnya)</div>', unsafe_allow_html=True)
+    st.markdown('<div class="zone-title">Zona 1: Pemantauan (Indikator Kinerja Utama, Pembanding Kuartal & Threshold)</div>', unsafe_allow_html=True)
 
     col_f1, col_f2, col_f3 = st.columns(3)
-    tanggal_list = sorted(df['tanggal_potret'].unique(), reverse=True)
-    selected_date = col_f1.selectbox("📅 Pilih Tanggal Potret (Snapshot)", tanggal_list)
+    tanggal_options = ["Semua Potret"] + list(sorted(df['tanggal_potret'].unique(), reverse=True))
+    selected_date = col_f1.selectbox("Pilih Tanggal Potret (Snapshot)", tanggal_options)
 
+    # Siapkan data potret terpilih (df_base_current) dan potret sebelumnya (df_base_prev) untuk perbandingan
     tanggal_sorted = sorted(df['tanggal_potret'].unique())
-    current_idx = tanggal_sorted.index(selected_date)
-    prev_date = tanggal_sorted[current_idx - 1] if current_idx > 0 else None
+    if selected_date != "Semua Potret":
+        current_idx = tanggal_sorted.index(selected_date)
+        prev_date = tanggal_sorted[current_idx - 1] if current_idx > 0 else None
+        df_base_current = df[df['tanggal_potret'] == selected_date].copy()
+        df_base_prev = df[df['tanggal_potret'] == prev_date].copy() if prev_date else pd.DataFrame()
+        is_all_snapshots = False
+    else:
+        df_base_current = df.copy()
+        df_base_prev = pd.DataFrame()
+        is_all_snapshots = True
 
-    df_current = df[df['tanggal_potret'] == selected_date].copy()
-    df_prev = df[df['tanggal_potret'] == prev_date].copy() if prev_date else pd.DataFrame()
+    df_current = df_base_current.copy()
+    df_prev = df_base_prev.copy()
 
-    segmen_options = ["Semua Segmen"] + list(df['nama_segmen'].dropna().unique())
-    selected_segmen = col_f2.selectbox("🏷️ Filter Segmen", segmen_options)
+    # Filter segmen
+    segmen_options = ["Semua Segmen"] + URUTAN_SEGMEN
+    selected_segmen = col_f2.selectbox("Filter Segmen", segmen_options)
 
     if selected_segmen != "Semua Segmen":
         df_current = df_current[df_current['nama_segmen'] == selected_segmen]
         if not df_prev.empty:
             df_prev = df_prev[df_prev['nama_segmen'] == selected_segmen]
 
-    search_pelanggan = col_f3.text_input("🔍 Cari Nama Pelanggan", "")
+    # Filter pencarian nama pelanggan
+    search_pelanggan = col_f3.text_input(" Cari Nama Pelanggan", "")
     if search_pelanggan:
         df_current = df_current[df_current['nama_pelanggan'].str.contains(search_pelanggan, case=False, na=False)]
 
+    # Data pelanggan teramati (yang masuk dalam 3 segmen aktif)
+    df_teramati = df_current[df_current['nama_segmen'].isin(URUTAN_SEGMEN)].copy()
+
     st.markdown("<br>", unsafe_allow_html=True)
 
-    kpi1_aktif = df_current['recency_hari'].notnull().sum()
+    # KPI-1: Jumlah pelanggan aktif/teramati dibanding potret sebelumnya
+    kpi1_aktif = int(df_teramati['recency_hari'].notnull().sum())
     total_terdaftar = 107
-    prev_kpi1 = df_prev['recency_hari'].notnull().sum() if not df_prev.empty else 0
-    diff_kpi1 = kpi1_aktif - prev_kpi1
-    sub_kpi1 = f"Lalu: {prev_kpi1} (Δ {diff_kpi1:+d})" if not df_prev.empty else "Potret Awal"
+    if is_all_snapshots:
+        sub_kpi1 = "Gabungan Semua Potret"
+    elif not df_prev.empty:
+        prev_kpi1 = int(df_prev[df_prev['nama_segmen'].isin(URUTAN_SEGMEN)]['recency_hari'].notnull().sum())
+        diff_kpi1 = kpi1_aktif - prev_kpi1
+        sub_kpi1 = f"Lalu: {prev_kpi1} (Δ {diff_kpi1:+d})"
+    else:
+        sub_kpi1 = "Potret Awal"
+    st1_label, st1_cls = eval_min_threshold(kpi1_aktif, THRESHOLDS["kpi1_min_aktif"], THRESHOLDS["kpi1_pantau_aktif"])
 
-    dominant_segmen = df_current['nama_segmen'].mode()
+    # KPI-2: Segmen yang paling banyak muncul (mode) pada data teramati
+    dominant_segmen = df_teramati['nama_segmen'].mode()
     kpi2_text = dominant_segmen[0] if not dominant_segmen.empty else "-"
-    prev_dominant = df_prev['nama_segmen'].mode() if not df_prev.empty else pd.Series()
-    prev_kpi2_text = prev_dominant[0] if not prev_dominant.empty else "-"
-    sub_kpi2 = f"Lalu: {prev_kpi2_text}" if not df_prev.empty else "Potret Awal"
+    if is_all_snapshots:
+        sub_kpi2 = "Gabungan Semua Potret"
+    elif not df_prev.empty:
+        prev_dominant = df_prev[df_prev['nama_segmen'].isin(URUTAN_SEGMEN)]['nama_segmen'].mode()
+        prev_kpi2_text = prev_dominant[0] if not prev_dominant.empty else "-"
+        sub_kpi2 = f"Lalu: {prev_kpi2_text}"
+    else:
+        sub_kpi2 = "Potret Awal"
+    if kpi2_text == THRESHOLDS["kpi2_target_dominan"]:
+        st2_label, st2_cls = "Aman", "status-aman"
+    elif kpi2_text == "Pelanggan Pasif":
+        st2_label, st2_cls = "Kritis", "status-kritis"
+    else:
+        st2_label, st2_cls = "Pantau", "status-pantau"
 
-    kpi3_monetary = df_current['monetary_nilai'].sum() / 1_000_000_000
-    prev_kpi3 = df_prev['monetary_nilai'].sum() / 1_000_000_000 if not df_prev.empty else 0
-    diff_kpi3 = kpi3_monetary - prev_kpi3
-    sub_kpi3 = f"Lalu: Rp {prev_kpi3:.1f}M (Δ {diff_kpi3:+.1f}M)" if not df_prev.empty else "Potret Awal"
+    # KPI-3: Total nilai transaksi (monetary) dalam satuan Miliar Rupiah
+    kpi3_monetary = float(df_teramati['monetary_nilai'].sum() / 1_000_000_000)
+    if is_all_snapshots:
+        sub_kpi3 = "Gabungan Semua Potret"
+    elif not df_prev.empty:
+        prev_kpi3 = float(df_prev[df_prev['nama_segmen'].isin(URUTAN_SEGMEN)]['monetary_nilai'].sum() / 1_000_000_000)
+        diff_kpi3 = kpi3_monetary - prev_kpi3
+        sub_kpi3 = f"Lalu: Rp {prev_kpi3:.1f}M (Δ {diff_kpi3:+.1f}M)"
+    else:
+        sub_kpi3 = "Potret Awal"
+    st3_label, st3_cls = eval_min_threshold(kpi3_monetary, THRESHOLDS["kpi3_min_omset_m"], THRESHOLDS["kpi3_pantau_omset_m"])
 
-    total_all_monetary = df['monetary_nilai'].sum()
-    kpi4_konsentrasi = (df_current['monetary_nilai'].sum() / total_all_monetary * 100) if total_all_monetary > 0 else 0
-    prev_total_mon = df_prev['monetary_nilai'].sum() if not df_prev.empty else 0
-    prev_kpi4 = (prev_total_mon / total_all_monetary * 100) if total_all_monetary > 0 else 0
-    diff_kpi4 = kpi4_konsentrasi - prev_kpi4
-    sub_kpi4 = f"Lalu: {prev_kpi4:.1f}% (Δ {diff_kpi4:+.1f}%)" if not df_prev.empty else "Potret Awal"
+    # KPI-4: Persentase porsi omset Pelanggan Inti terhadap total omset teramati
+    kpi4_inti_pct = hitung_porsi_inti(df_base_current[df_base_current['nama_segmen'].isin(URUTAN_SEGMEN)])
+    if is_all_snapshots:
+        sub_kpi4 = "Semua Potret"
+    elif not df_base_prev.empty:
+        prev_kpi4_pct = hitung_porsi_inti(df_base_prev[df_base_prev['nama_segmen'].isin(URUTAN_SEGMEN)])
+        diff_kpi4 = kpi4_inti_pct - prev_kpi4_pct
+        sub_kpi4 = f"Lalu: {prev_kpi4_pct:.2f}% (Δ {diff_kpi4:+.2f}%)"
+    else:
+        sub_kpi4 = "Potret Awal"
+    st4_label, st4_cls = eval_inti_share_threshold(kpi4_inti_pct)
 
-    kpi5_pindah = df_current['status_perpindahan'].isin(['Tetap', 'Naik', 'Turun']).sum()
-    prev_kpi5 = df_prev['status_perpindahan'].isin(['Tetap', 'Naik', 'Turun']).sum() if not df_prev.empty else 0
-    diff_kpi5 = kpi5_pindah - prev_kpi5
-    sub_kpi5 = f"Lalu: {prev_kpi5} orang (Δ {diff_kpi5:+d})" if not df_prev.empty else "Potret Awal"
+    # KPI-5: Jumlah pelanggan dengan pergerakan/posisi segmen aktif (Tetap, Naik, Turun)
+    kpi5_pindah = int(df_current['status_perpindahan'].isin(['Tetap', 'Naik', 'Turun']).sum())
+    if is_all_snapshots:
+        sub_kpi5 = "Gabungan Semua Potret"
+    elif not df_prev.empty:
+        prev_kpi5 = int(df_prev['status_perpindahan'].isin(['Tetap', 'Naik', 'Turun']).sum())
+        diff_kpi5 = kpi5_pindah - prev_kpi5
+        sub_kpi5 = f"Lalu: {prev_kpi5} orang (Δ {diff_kpi5:+d})"
+    else:
+        sub_kpi5 = "Potret Awal"
+    st5_label, st5_cls = eval_max_threshold(kpi5_pindah, THRESHOLDS["kpi5_max_pindah"], THRESHOLDS["kpi5_pantau_pindah"])
 
-    kpi6_hadir = df_current['status_perpindahan'].isin(['Masuk', 'Kembali', 'Keluar', 'Tidak Hadir']).sum()
-    prev_kpi6 = df_prev['status_perpindahan'].isin(['Masuk', 'Kembali', 'Keluar', 'Tidak Hadir']).sum() if not df_prev.empty else 0
-    diff_kpi6 = kpi6_hadir - prev_kpi6
-    sub_kpi6 = f"Lalu: {prev_kpi6} orang (Δ {diff_kpi6:+d})" if not df_prev.empty else "Potret Awal"
+    # KPI-6: Jumlah pelanggan dengan status kehadiran/keluar-masuk (Masuk, Kembali, Keluar, Tidak Hadir)
+    kpi6_hadir = int(df_current['status_perpindahan'].isin(['Masuk', 'Kembali', 'Keluar', 'Tidak Hadir']).sum())
+    if is_all_snapshots:
+        sub_kpi6 = "Gabungan Semua Potret"
+    elif not df_prev.empty:
+        prev_kpi6 = int(df_prev['status_perpindahan'].isin(['Masuk', 'Kembali', 'Keluar', 'Tidak Hadir']).sum())
+        diff_kpi6 = kpi6_hadir - prev_kpi6
+        sub_kpi6 = f"Lalu: {prev_kpi6} orang (Δ {diff_kpi6:+d})"
+    else:
+        sub_kpi6 = "Potret Awal"
+    st6_label, st6_cls = eval_max_threshold(kpi6_hadir, THRESHOLDS["kpi6_max_status"], THRESHOLDS["kpi6_pantau_status"])
 
+    # Tampilkan 6 kartu KPI dalam satu baris 6 kolom
     kc1, kc2, kc3, kc4, kc5, kc6 = st.columns(6)
     with kc1:
-        st.markdown(f'<div class="kpi-box"><div class="kpi-title">KPI-1 Pelanggan Aktif</div><div class="kpi-value">{kpi1_aktif}/{total_terdaftar}</div><div class="kpi-sub">{sub_kpi1}</div></div>', unsafe_allow_html=True)
+        render_kpi_card("KPI-1 Pelanggan Aktif", f"{kpi1_aktif}/{total_terdaftar}", sub_kpi1, f"Min {THRESHOLDS['kpi1_min_aktif']}", st1_label, st1_cls)
     with kc2:
-        st.markdown(f'<div class="kpi-box"><div class="kpi-title">KPI-2 Segmen Dominan</div><div class="kpi-value" style="font-size: 0.8rem; margin-top: 3px;">{kpi2_text}</div><div class="kpi-sub">{sub_kpi2}</div></div>', unsafe_allow_html=True)
+        render_kpi_card("KPI-2 Segmen Dominan", kpi2_text, sub_kpi2, "Target Rutin", st2_label, st2_cls, value_style="font-size: 0.8rem; margin-top: 3px;")
     with kc3:
-        st.markdown(f'<div class="kpi-box"><div class="kpi-title">KPI-3 Total Omset</div><div class="kpi-value">Rp {kpi3_monetary:.1f}M</div><div class="kpi-sub">{sub_kpi3}</div></div>', unsafe_allow_html=True)
+        render_kpi_card("KPI-3 Total Omset", f"Rp {kpi3_monetary:.1f}M", sub_kpi3, f"Min Rp {THRESHOLDS['kpi3_min_omset_m']:.0f}M", st3_label, st3_cls)
     with kc4:
-        st.markdown(f'<div class="kpi-box"><div class="kpi-title">KPI-4 Omset</div><div class="kpi-value">{kpi4_konsentrasi:.1f}%</div><div class="kpi-sub">{sub_kpi4}</div></div>', unsafe_allow_html=True)
+        render_kpi_card("KPI-4 Omset Pelanggan Inti", f"{kpi4_inti_pct:.2f}%", sub_kpi4, "Aman 50–70%", st4_label, st4_cls)
     with kc5:
-        st.markdown(f'<div class="kpi-box"><div class="kpi-title">KPI-5 Pindah Segmen</div><div class="kpi-value">{kpi5_pindah} Orang</div><div class="kpi-sub">{sub_kpi5}</div></div>', unsafe_allow_html=True)
+        render_kpi_card("KPI-5 Pindah Segmen", f"{kpi5_pindah} Orang", sub_kpi5, f"Maks {THRESHOLDS['kpi5_max_pindah']}", st5_label, st5_cls)
     with kc6:
-        st.markdown(f'<div class="kpi-box"><div class="kpi-title">KPI-6 Status Pelanggan</div><div class="kpi-value">{kpi6_hadir} Orang</div><div class="kpi-sub">{sub_kpi6}</div></div>', unsafe_allow_html=True)
+        render_kpi_card("KPI-6 Status Pelanggan", f"{kpi6_hadir} Orang", sub_kpi6, f"Maks {THRESHOLDS['kpi6_max_status']}", st6_label, st6_cls)
 
     st.markdown('</div>', unsafe_allow_html=True)
 
-    # --- ZONA 2 ---
+    # --- ZONA 2: GRAFIK KOMPOSISI, OMSET PER SEGMEN & MATRIKS PERPINDAHAN ---
     st.markdown('<div class="zone-card">', unsafe_allow_html=True)
     st.markdown('<div class="zone-title">Zona 2: Penelusuran (Komposisi Pelanggan, Nilai Transaksi, & Matriks Perpindahan)</div>', unsafe_allow_html=True)
 
     col_z1, col_z2, col_z3 = st.columns(3)
+    urutan_aktif_grafik = [s for s in URUTAN_SEGMEN if s in df_teramati['nama_segmen'].unique()]
 
+    # Grafik 1: Bar chart horizontal jumlah pelanggan per segmen
     with col_z1:
         st.markdown("##### **Komposisi Pelanggan**")
-        comp_data = df_current['nama_segmen'].value_counts().reset_index()
-        comp_data.columns = ['Segmen', 'Jumlah']
-        if not comp_data.empty:
-            fig_c1 = px.bar(comp_data, x='Jumlah', y='Segmen', orientation='h', text_auto=True)
+        if urutan_aktif_grafik:
+            comp_counts = df_teramati['nama_segmen'].value_counts()
+            comp_data = pd.DataFrame({
+                'Segmen': urutan_aktif_grafik,
+                'Jumlah': [int(comp_counts.get(s, 0)) for s in urutan_aktif_grafik]
+            })
+            fig_c1 = px.bar(
+                comp_data,
+                x='Jumlah',
+                y='Segmen',
+                orientation='h',
+                text_auto=True,
+                category_orders={'Segmen': urutan_aktif_grafik}
+            )
             fig_c1.update_layout(
                 margin=dict(t=10, b=10, l=10, r=10),
                 height=280,
@@ -316,32 +552,52 @@ def show_dashboard_page():
             )
             st.plotly_chart(fig_c1, use_container_width=True)
         else:
-            st.info("Tidak ada data.")
+            st.info("Tidak ada data pelanggan teramati.")
 
+    # Grafik 2: Bar chart horizontal nilai transaksi (Monetary) per segmen
     with col_z2:
-        st.markdown("##### **Nilai Transaksi (Juta Rp)**")
-        mon_data = df_current.groupby('nama_segmen')['monetary_nilai'].sum().reset_index()
-        mon_data['Monetary (Juta)'] = mon_data['monetary_nilai'] / 1_000_000
-        if not mon_data.empty:
-            fig_c2 = px.bar(mon_data, x='Monetary (Juta)', y='nama_segmen', orientation='h', text_auto='.1f')
+        st.markdown("##### **Nilai Transaksi (Rp)**")
+        if urutan_aktif_grafik:
+            mon_sums = df_teramati.groupby('nama_segmen')['monetary_nilai'].sum()
+            mon_data = pd.DataFrame({
+                'nama_segmen': urutan_aktif_grafik,
+                'monetary_nilai': [float(mon_sums.get(s, 0.0)) for s in urutan_aktif_grafik]
+            })
+            mon_data['Monetary (Juta)'] = mon_data['monetary_nilai'] / 1_000_000
+            mon_data['Label Nilai'] = mon_data['monetary_nilai'].apply(format_label_juta_atau_m)
+            mon_data['Nominal Penuh'] = mon_data['monetary_nilai'].apply(format_rupiah_id)
+
+            fig_c2 = px.bar(
+                mon_data,
+                x='Monetary (Juta)',
+                y='nama_segmen',
+                orientation='h',
+                text='Label Nilai',
+                custom_data=['Nominal Penuh'],
+                category_orders={'nama_segmen': urutan_aktif_grafik}
+            )
+            fig_c2.update_traces(
+                textposition='inside',
+                insidetextanchor='middle',
+                hovertemplate="<b>%{y}</b><br>Ringkas: %{text}<br>Total: %{customdata[0]}<extra></extra>"
+            )
             fig_c2.update_layout(
                 margin=dict(t=10, b=10, l=10, r=10),
                 height=280,
-                xaxis_title="",
+                xaxis_title="Satuan Juta Rupiah",
                 yaxis_title="",
                 yaxis=dict(autorange="reversed")
             )
             st.plotly_chart(fig_c2, use_container_width=True)
         else:
-            st.info("Tidak ada data.")
+            st.info("Tidak ada data nilai transaksi.")
 
+    # Grafik 3: Heatmap matriks perpindahan segmen (potret sebelumnya vs potret sekarang)
     with col_z3:
         st.markdown("##### **Matriks Perpindahan Segmen**")
         st.markdown("<p style='font-size: 0.65rem; color: #64748b; margin-top: -5px;'>Y: Kuartal Lalu (Inti, Rutin, Pasif) ➔ X: Kuartal Sekarang</p>", unsafe_allow_html=True)
         
-        kategori_urutan = ["Pelanggan Inti", "Pelanggan Rutin", "Pelanggan Pasif"]
         label_pendek = ["Inti", "Rutin", "Pasif"]
-        
         segmen_nama_map = {
             1: "Pelanggan Inti",
             2: "Pelanggan Rutin",
@@ -351,12 +607,12 @@ def show_dashboard_page():
             "Pelanggan Pasif": "Pelanggan Pasif"
         }
         
-        df_matrix = df_current.copy()
+        df_matrix = df_teramati.copy()
         df_matrix['Kuartal Lalu'] = df_matrix['sk_segmen_potret_sebelumnya'].map(segmen_nama_map)
         df_matrix['Kuartal Sekarang'] = df_matrix['nama_segmen'].map(segmen_nama_map)
         
         matrix_data = pd.crosstab(df_matrix['Kuartal Lalu'], df_matrix['Kuartal Sekarang'])
-        matrix_data = matrix_data.reindex(index=kategori_urutan, columns=kategori_urutan, fill_value=0)
+        matrix_data = matrix_data.reindex(index=URUTAN_SEGMEN, columns=URUTAN_SEGMEN, fill_value=0)
         
         fig_heat = px.imshow(
             matrix_data,
@@ -378,19 +634,21 @@ def show_dashboard_page():
 
     st.markdown('</div>', unsafe_allow_html=True)
 
-    # --- ZONA 3 ---
+    # --- ZONA 3: TABEL RINCIAN PELANGGAN TERAMATI SESUAI FILTER AKTIF ---
     st.markdown('<div class="zone-card">', unsafe_allow_html=True)
-    st.markdown('<div class="zone-title">Zona 3: Tindak Lanjut (Ringkasan Data Ringkas & Status)</div>', unsafe_allow_html=True)
+    st.markdown('<div class="zone-title">Zona 3: Tindak Lanjut (Rincian Pelanggan Teramati & Status)</div>', unsafe_allow_html=True)
 
-    df_display = df_current[['nama_pelanggan', 'nama_segmen', 'recency_hari', 'frequency_transaksi', 'monetary_nilai', 'status_perpindahan', 'jarak_ke_centroid']].copy()
-    df_display.columns = ['Nama Pelanggan', 'Segmen', 'Recency (Hari)', 'Frequency (Faktur)', 'Monetary (Rp)', 'Status Perpindahan', 'Jarak ke Centroid']
+    df_zona3_sorted = urutkan_tabel_segmen(df_teramati)
+    st.caption(f"Menampilkan {len(df_zona3_sorted)} pelanggan teramati sesuai potret/filter aktif.")
 
-    df_display['Monetary (Rp)'] = df_display['Monetary (Rp)'].apply(lambda x: f"Rp {x:,.0f}" if pd.notnull(x) else "-")
-    df_display['Recency (Hari)'] = df_display['Recency (Hari)'].apply(lambda x: f"{int(x)}" if pd.notnull(x) else "-")
-    df_display['Frequency (Faktur)'] = df_display['Frequency (Faktur)'].apply(lambda x: f"{int(x)}" if pd.notnull(x) else "-")
-    df_display['Jarak ke Centroid'] = df_display['Jarak ke Centroid'].apply(lambda x: f"{x:.4f}" if pd.notnull(x) else "-")
-
-    st.dataframe(df_display, use_container_width=True, hide_index=True, height=300)
+    df_display = siapkan_tabel_tampilan(df_zona3_sorted)
+    st.dataframe(
+        df_display,
+        use_container_width=True,
+        hide_index=True,
+        height=300,
+        column_config={"No": st.column_config.NumberColumn("No", width="small")}
+    )
 
     st.markdown('</div>', unsafe_allow_html=True)
 
@@ -398,6 +656,7 @@ def show_dashboard_page():
 # ==========================================
 # BLOK 4: KONTROL ROUTING AJUAN UTAMA
 # ==========================================
+# Tentukan halaman yang tampil berdasarkan status login dan state halaman aktif
 if not st.session_state.logged_in:
     show_login_page()
 else:
