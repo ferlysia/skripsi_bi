@@ -357,8 +357,8 @@ def show_rincian_pelanggan():
         st.session_state.page = "dashboard"
         st.rerun()
 
-    st.markdown("### Halaman Rincian Pelanggan Teramati & Status")
-    st.markdown("<p style='color: #64748b; margin-top: -10px;'>Menampilkan pelanggan teramati (bersegmen aktif) beserta metrik RFM, jarak ke centroid, dan status perpindahan.</p>", unsafe_allow_html=True)
+    st.markdown("### Halaman Rincian Pelanggan & Status Perpindahan")
+    st.markdown("<p style='color: #64748b; margin-top: -10px;'></p>", unsafe_allow_html=True)
 
     df_teramati_all = df[df['nama_segmen'].isin(URUTAN_SEGMEN)].copy()
 
