@@ -242,6 +242,7 @@ def render_kpi_card(title, value, sub_text, thresh_label, status_text, status_cl
 DB_URL = "postgresql://kanechen@localhost:5432/dwh_tribangun"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CSV_FALLBACK_PATH = os.path.join(BASE_DIR, "data_snapshot.csv")
+MANUAL_PDF_PATH = os.path.join(BASE_DIR, "buku_manual.pdf")
 
 
 @st.cache_resource
@@ -367,15 +368,31 @@ def show_rincian_pelanggan():
 # ==========================================
 def show_dashboard_page():
     """Menampilkan dashboard utama: header navigasi, Zona 1 (KPI), Zona 2 (Grafik), dan Zona 3 (Tabel)."""
-    top_col1, top_col2, top_col3 = st.columns([3, 1, 1])
+    top_col1, top_col2, top_col3, top_col4 = st.columns([2.7, 1.0, 1.1, 0.8])
     with top_col1:
         st.markdown("###  Dashboard Segmentasi Pelanggan")
-        st.markdown("<p style='color: #64748b; margin-top: -10px;'>PT Tri Bangun Usaha Persada</p>", unsafe_allow_html=True)
+        st.markdown(
+            "<p style='color: #64748b; margin-top: -10px; margin-bottom: 2px;'>PT Tri Bangun Usaha Persada</p>"
+            "<p style='color: #475569; font-size: 0.8rem; margin-top: 0px;'>Pembuat Web: <b>Kane Chen</b> — Sistem Informasi (NIM: 825230145)</p>",
+            unsafe_allow_html=True
+        )
     with top_col2:
         if st.button(" Buka Rincian", use_container_width=True):
             st.session_state.page = "rincian"
             st.rerun()
     with top_col3:
+        if os.path.exists(MANUAL_PDF_PATH):
+            with open(MANUAL_PDF_PATH, "rb") as f_pdf:
+                st.download_button(
+                    label=" Buku Manual",
+                    data=f_pdf.read(),
+                    file_name="buku_manual.pdf",
+                    mime="application/pdf",
+                    use_container_width=True
+                )
+        else:
+            st.button(" Buku Manual", use_container_width=True, disabled=True)
+    with top_col4:
         if st.button(" Keluar", use_container_width=True):
             st.session_state.logged_in = False
             st.rerun()
