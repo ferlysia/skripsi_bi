@@ -28,6 +28,12 @@ if "page" not in st.session_state:
 URUTAN_SEGMEN = ["Pelanggan Inti", "Pelanggan Rutin", "Pelanggan Pasif"]
 RANK_SEGMEN = {nama: idx for idx, nama in enumerate(URUTAN_SEGMEN)}
 
+WARNA_SEGMEN = {
+    "Pelanggan Inti": "#16a34a",   # Hijau
+    "Pelanggan Rutin": "#dc2626",  # Merah
+    "Pelanggan Pasif": "#ec4899",  # Pink
+}
+
 st.markdown("""
     <style>
         .main { background-color: #f4f6f9; }
@@ -278,7 +284,6 @@ def load_data():
 
 @st.cache_data
 def hitung_evaluasi_k(df_source, tanggal_potret):
-    """Menghitung WCSS (Elbow) dan Silhouette Score untuk k = 2..6 pada potret terpilih."""
     sub = df_source[df_source['nama_segmen'].isin(URUTAN_SEGMEN)].copy()
     if tanggal_potret != "Semua Potret":
         sub = sub[sub['tanggal_potret'] == tanggal_potret].copy()
@@ -329,11 +334,13 @@ def show_login_page():
                 if email_input == "admin@tribangun.com" and password_input == "tribangun2026":
                     st.session_state.logged_in = True
                     st.session_state.role = "admin"
+                    st.session_state.page = "dashboard"
                     st.success("Login Admin Berhasil! Mengarahkan ke dashboard...")
                     st.rerun()
                 elif email_input == "user@tribangun.com" and password_input == "tribangun2026":
                     st.session_state.logged_in = True
                     st.session_state.role = "user"
+                    st.session_state.page = "dashboard"
                     st.success("Login User Berhasil! Mengarahkan ke dashboard...")
                     st.rerun()
                 else:
@@ -386,83 +393,188 @@ def show_rincian_pelanggan():
 
 
 # ==========================================
-# BLOK 2B: PANEL KHUSUS ADMIN (ELBOW, SILHOUETTE & HITUNGAN MANUAL RFM)
+# BLOK 2B: HALAMAN METHOD KHUSUS ADMIN
 # ==========================================
-def show_admin_panel(df_teramati, selected_date):
+def show_method_page():
+    if st.session_state.role != "admin":
+        st.session_state.page = "dashboard"
+        st.rerun()
+
+    nav_l, nav_r = st.columns([4, 1])
+    with nav_l:
+        st.markdown("### Method: Elbow, Silhouette, RFM & K-Means Centroid")
+        st.markdown("<p style='color: #64748b; margin-top: -10px;'>Visualisasi evaluasi klaster, profil RFM, dan posisi centroid tiap segmen (Khusus Admin).</p>", unsafe_allow_html=True)
+    with nav_r:
+        if st.button("Kembali ke Dashboard", use_container_width=True):
+            st.session_state.page = "dashboard"
+            st.rerun()
+
+    potret_opts = ["Semua Potret"] + list(sorted(df['tanggal_potret'].unique(), reverse=True))
+    pilih_potret = st.selectbox("Pilih Potret Snapshot", potret_opts, key="method_potret")
+
+    df_sub = df[df['nama_segmen'].isin(URUTAN_SEGMEN)].copy()
+    if pilih_potret != "Semua Potret":
+        df_sub = df_sub[df_sub['tanggal_potret'] == pilih_potret].copy()
+    df_sub = df_sub.dropna(subset=['recency_hari', 'frequency_transaksi', 'monetary_nilai'])
+
+    # --- Baris 1: Grafik Elbow & Silhouette ---
     st.markdown('<div class="zone-card">', unsafe_allow_html=True)
-    st.markdown('<div class="zone-title">Panel Khusus Admin: Evaluasi Klaster (Elbow & Silhouette) & Perhitungan Manual RFM</div>', unsafe_allow_html=True)
-
-    tab_eval, tab_manual = st.tabs(["📉 Grafik Elbow & Silhouette", "🧮 Perhitungan Manual RFM"])
-
-    with tab_eval:
-        eval_df = hitung_evaluasi_k(df, selected_date)
-        if not eval_df.empty:
-            c_left, c_right = st.columns(2)
-            with c_left:
-                st.markdown("##### **Elbow Method (WCSS / Inertia)**")
-                fig_elbow = px.line(eval_df, x="k", y="wcss", markers=True)
-                fig_elbow.update_layout(margin=dict(t=15, b=15, l=15, r=15), height=280, xaxis_title="Jumlah Klaster (k)", yaxis_title="WCSS")
-                st.plotly_chart(fig_elbow, use_container_width=True)
-            with c_right:
-                st.markdown("##### **Silhouette Score**")
-                fig_sil = px.line(eval_df, x="k", y="silhouette", markers=True)
-                fig_sil.update_layout(margin=dict(t=15, b=15, l=15, r=15), height=280, xaxis_title="Jumlah Klaster (k)", yaxis_title="Silhouette Score")
-                st.plotly_chart(fig_sil, use_container_width=True)
-
-            st.dataframe(
-                eval_df.rename(columns={"k": "Jumlah Klaster (k)", "wcss": "WCSS (Inertia)", "silhouette": "Silhouette Score"}),
-                use_container_width=True,
-                hide_index=True
+    st.markdown('<div class="zone-title">1. Evaluasi Jumlah Klaster (Elbow & Silhouette)</div>', unsafe_allow_html=True)
+    eval_df = hitung_evaluasi_k(df, pilih_potret)
+    if not eval_df.empty:
+        c_el, c_si = st.columns(2)
+        with c_el:
+            fig_elbow = go.Figure()
+            fig_elbow.add_trace(go.Scatter(
+                x=eval_df["k"],
+                y=eval_df["wcss"],
+                mode="lines+markers",
+                line=dict(color="#ef4444", width=3),
+                marker=dict(size=10, color="#991b1b", line=dict(color="#ffffff", width=2)),
+                name="WCSS"
+            ))
+            fig_elbow.update_layout(
+                title="Elbow Curve (WCSS)",
+                xaxis_title="Jumlah Klaster (k)",
+                yaxis_title="WCSS",
+                height=300,
+                margin=dict(t=40, b=20, l=20, r=20),
+                plot_bgcolor="#fff7ed",
+                paper_bgcolor="#ffffff"
             )
-        else:
-            st.info("Data pelanggan teramati belum cukup untuk menghitung metrik evaluasi klaster.")
+            st.plotly_chart(fig_elbow, use_container_width=True)
 
-    with tab_manual:
-        st.markdown("##### **Rincian Perhitungan RFM, Transformasi Log & Standarisasi**")
-        st.caption("Rumus: f_log = ln(1 + Frequency), m_log = ln(1 + Monetary), z = (x - μ) / σ, Jarak Euclidean = √(Σ(z_i - c_i)²)")
+        with c_si:
+            fig_sil = go.Figure()
+            fig_sil.add_trace(go.Scatter(
+                x=eval_df["k"],
+                y=eval_df["silhouette"],
+                mode="lines+markers",
+                line=dict(color="#2563eb", width=3),
+                marker=dict(size=10, color="#f59e0b", line=dict(color="#1e3a8a", width=2)),
+                name="Silhouette"
+            ))
+            fig_sil.update_layout(
+                title="Silhouette Score per k",
+                xaxis_title="Jumlah Klaster (k)",
+                yaxis_title="Silhouette Score",
+                height=300,
+                margin=dict(t=40, b=20, l=20, r=20),
+                plot_bgcolor="#eff6ff",
+                paper_bgcolor="#ffffff"
+            )
+            st.plotly_chart(fig_sil, use_container_width=True)
+    else:
+        st.info("Data belum mencukupi untuk menghitung grafik Elbow & Silhouette.")
+    st.markdown('</div>', unsafe_allow_html=True)
 
-        df_m = df_teramati.dropna(subset=['recency_hari', 'frequency_transaksi', 'monetary_nilai']).copy()
-        if not df_m.empty:
-            df_m["f_log"] = np.log1p(df_m["frequency_transaksi"].clip(lower=0).astype(float))
-            df_m["m_log"] = np.log1p(df_m["monetary_nilai"].clip(lower=0).astype(float))
+    # --- Baris 2: Grafik RFM per Segmen ---
+    st.markdown('<div class="zone-card">', unsafe_allow_html=True)
+    st.markdown('<div class="zone-title">2. Profil RFM per Segmen (Recency, Frequency, Monetary)</div>', unsafe_allow_html=True)
+    if not df_sub.empty:
+        rfm_agg = df_sub.groupby("nama_segmen", as_index=False).agg(
+            avg_recency=("recency_hari", "mean"),
+            avg_frequency=("frequency_transaksi", "mean"),
+            avg_monetary_jt=("monetary_nilai", lambda s: float(s.mean() / 1_000_000))
+        )
+        rfm_agg["_ord"] = rfm_agg["nama_segmen"].map(RANK_SEGMEN).fillna(99)
+        rfm_agg = rfm_agg.sort_values("_ord")
 
-            raw_feats = df_m[["recency_hari", "f_log", "m_log"]].astype(float)
-            means = raw_feats.mean()
-            stds = raw_feats.std(ddof=0).replace(0, 1.0)
-            scaled_feats = (raw_feats - means) / stds
+        r1, r2, r3 = st.columns(3)
+        with r1:
+            fig_r = px.bar(
+                rfm_agg, x="nama_segmen", y="avg_recency",
+                color="nama_segmen", color_discrete_map=WARNA_SEGMEN,
+                category_orders={"nama_segmen": URUTAN_SEGMEN},
+                text_auto=".1f", title="Rata-rata Recency (Hari)"
+            )
+            fig_r.update_layout(showlegend=False, height=280, margin=dict(t=40, b=20, l=15, r=15), xaxis_title="", yaxis_title="Hari")
+            st.plotly_chart(fig_r, use_container_width=True)
 
-            df_m["z_recency"] = scaled_feats["recency_hari"]
-            df_m["z_f_log"] = scaled_feats["f_log"]
-            df_m["z_m_log"] = scaled_feats["m_log"]
+        with r2:
+            fig_f = px.bar(
+                rfm_agg, x="nama_segmen", y="avg_frequency",
+                color="nama_segmen", color_discrete_map=WARNA_SEGMEN,
+                category_orders={"nama_segmen": URUTAN_SEGMEN},
+                text_auto=".1f", title="Rata-rata Frequency (Faktur)"
+            )
+            fig_f.update_layout(showlegend=False, height=280, margin=dict(t=40, b=20, l=15, r=15), xaxis_title="", yaxis_title="Faktur")
+            st.plotly_chart(fig_f, use_container_width=True)
 
-            df_m_sorted = urutkan_tabel_segmen(df_m)
-            manual_view = pd.DataFrame({
-                "No": range(1, len(df_m_sorted) + 1),
-                "Nama Pelanggan": df_m_sorted["nama_pelanggan"],
-                "Segmen": df_m_sorted["nama_segmen"],
-                "R (Hari)": df_m_sorted["recency_hari"].astype(int),
-                "F (Faktur)": df_m_sorted["frequency_transaksi"].astype(int),
-                "M (Rp)": df_m_sorted["monetary_nilai"].apply(format_rupiah_id),
-                "ln(1+F)": df_m_sorted["f_log"].map(lambda x: f"{x:.4f}"),
-                "ln(1+M)": df_m_sorted["m_log"].map(lambda x: f"{x:.4f}"),
-                "Z-R": df_m_sorted["z_recency"].map(lambda x: f"{x:.4f}"),
-                "Z-ln(1+F)": df_m_sorted["z_f_log"].map(lambda x: f"{x:.4f}"),
-                "Z-ln(1+M)": df_m_sorted["z_m_log"].map(lambda x: f"{x:.4f}"),
-                "Jarak Euclidean": df_m_sorted["jarak_ke_centroid"].apply(lambda x: f"{x:.4f}" if pd.notnull(x) else "-"),
-            })
-            st.dataframe(manual_view, use_container_width=True, hide_index=True, height=360)
-        else:
-            st.info("Tidak ada data RFM aktif untuk potret/filter yang dipilih.")
+        with r3:
+            fig_m = px.bar(
+                rfm_agg, x="nama_segmen", y="avg_monetary_jt",
+                color="nama_segmen", color_discrete_map=WARNA_SEGMEN,
+                category_orders={"nama_segmen": URUTAN_SEGMEN},
+                text_auto=".1f", title="Rata-rata Monetary (Juta Rp)"
+            )
+            fig_m.update_layout(showlegend=False, height=280, margin=dict(t=40, b=20, l=15, r=15), xaxis_title="", yaxis_title="Juta Rp")
+            st.plotly_chart(fig_m, use_container_width=True)
+    else:
+        st.info("Tidak ada data RFM untuk potret ini.")
+    st.markdown('</div>', unsafe_allow_html=True)
 
+    # --- Baris 3: Grafik K-Means & Centroid ---
+    st.markdown('<div class="zone-card">', unsafe_allow_html=True)
+    st.markdown('<div class="zone-title">3. Klasterisasi K-Means & Titik Centroid (Hijau = Inti, Merah = Rutin, Pink = Pasif)</div>', unsafe_allow_html=True)
+    if not df_sub.empty:
+        km_df = df_sub.copy()
+        km_df["f_log"] = np.log1p(km_df["frequency_transaksi"].clip(lower=0).astype(float))
+        km_df["m_log"] = np.log1p(km_df["monetary_nilai"].clip(lower=0).astype(float))
+
+        fig_km = go.Figure()
+        for seg in URUTAN_SEGMEN:
+            d_seg = km_df[km_df["nama_segmen"] == seg]
+            warna = WARNA_SEGMEN[seg]
+            if not d_seg.empty:
+                fig_km.add_trace(go.Scatter(
+                    x=d_seg["recency_hari"],
+                    y=d_seg["m_log"],
+                    mode="markers",
+                    name=seg,
+                    text=d_seg["nama_pelanggan"],
+                    marker=dict(size=9, color=warna, opacity=0.75, line=dict(color="#111827", width=0.8)),
+                    hovertemplate="<b>%{text}</b><br>Segmen: " + seg + "<br>Recency: %{x} hari<br>ln(1+M): %{y:.2f}<extra></extra>"
+                ))
+                cx = d_seg["recency_hari"].mean()
+                cy = d_seg["m_log"].mean()
+                fig_km.add_trace(go.Scatter(
+                    x=[cx],
+                    y=[cy],
+                    mode="markers+text",
+                    name=f"Centroid {seg.replace('Pelanggan ', '')}",
+                    text=[f"C-{seg.split()[-1]}"],
+                    textposition="top center",
+                    marker=dict(symbol="diamond", size=18, color=warna, line=dict(color="#000000", width=2.5)),
+                    hovertemplate=f"<b>Centroid {seg}</b><br>Recency: {cx:.1f} hari<br>ln(1+M): {cy:.2f}<extra></extra>"
+                ))
+
+        fig_km.update_layout(
+            title="Peta Klaster K-Means & Centroid (Recency vs ln(1+Monetary))",
+            xaxis_title="Recency (Hari)",
+            yaxis_title="ln(1 + Monetary)",
+            height=380,
+            margin=dict(t=45, b=25, l=25, r=25),
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1)
+        )
+        st.plotly_chart(fig_km, use_container_width=True)
+    else:
+        st.info("Tidak ada data untuk menampilkan grafik K-Means.")
     st.markdown('</div>', unsafe_allow_html=True)
 
 
 # ==========================================
-# BLOK 3: HALAMAN DASHBOARD SEGMENTASI UTAMA
+# BLOK 3: HALAMAN DASHBOARD SEGMENTASI UTAMA (3 ZONA)
 # ==========================================
 def show_dashboard_page():
-    role_label = "Admin" if st.session_state.role == "admin" else "User"
-    top_col1, top_col2, top_col3, top_col4 = st.columns([2.7, 1.0, 1.1, 0.8])
+    is_admin = (st.session_state.role == "admin")
+    role_label = "Admin" if is_admin else "User"
+
+    if is_admin:
+        top_col1, top_col2, top_col3, top_col4, top_col5 = st.columns([2.4, 0.9, 1.05, 0.85, 0.8])
+    else:
+        top_col1, top_col2, top_col3, top_col4 = st.columns([2.7, 1.0, 1.1, 0.8])
+
     with top_col1:
         st.markdown("### Dashboard Segmentasi Pelanggan")
         st.markdown(
@@ -486,11 +598,25 @@ def show_dashboard_page():
                 )
         else:
             st.button("Buku Manual", use_container_width=True, disabled=True)
-    with top_col4:
-        if st.button("Keluar", use_container_width=True):
-            st.session_state.logged_in = False
-            st.session_state.role = None
-            st.rerun()
+
+    if is_admin:
+        with top_col4:
+            if st.button("Method", use_container_width=True):
+                st.session_state.page = "method"
+                st.rerun()
+        with top_col5:
+            if st.button("Keluar", use_container_width=True):
+                st.session_state.logged_in = False
+                st.session_state.role = None
+                st.session_state.page = "dashboard"
+                st.rerun()
+    else:
+        with top_col4:
+            if st.button("Keluar", use_container_width=True):
+                st.session_state.logged_in = False
+                st.session_state.role = None
+                st.session_state.page = "dashboard"
+                st.rerun()
 
     # --- ZONA 1 ---
     st.markdown('<div class="zone-card">', unsafe_allow_html=True)
@@ -700,6 +826,15 @@ def show_dashboard_page():
             1: "Pelanggan Inti",
             2: "Pelanggan Rutin",
             3: "Pelanggan Pasif",
+            "1": "Pelanggan Inti",
+            "2": "Pelanggan Rutin",
+            "3": "Pelanggan Pasif",
+            "1.0": "Pelanggan Inti",
+            "2.0": "Pelanggan Rutin",
+            "3.0": "Pelanggan Pasif",
+            1.0: "Pelanggan Inti",
+            2.0: "Pelanggan Rutin",
+            3.0: "Pelanggan Pasif",
             "Pelanggan Inti": "Pelanggan Inti",
             "Pelanggan Rutin": "Pelanggan Rutin",
             "Pelanggan Pasif": "Pelanggan Pasif"
@@ -750,10 +885,6 @@ def show_dashboard_page():
 
     st.markdown('</div>', unsafe_allow_html=True)
 
-    # --- PANEL KHUSUS ADMIN ---
-    if st.session_state.role == "admin":
-        show_admin_panel(df_teramati, selected_date)
-
 
 # ==========================================
 # BLOK 4: KONTROL ROUTING AJUAN UTAMA
@@ -765,3 +896,5 @@ else:
         show_dashboard_page()
     elif st.session_state.page == "rincian":
         show_rincian_pelanggan()
+    elif st.session_state.page == "method":
+        show_method_page()
