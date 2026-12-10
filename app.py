@@ -288,6 +288,7 @@ def hitung_evaluasi_keseluruhan(df_source):
     sub = df_source[df_source['nama_segmen'].isin(URUTAN_SEGMEN)].dropna(
         subset=['recency_hari', 'frequency_transaksi', 'monetary_nilai']
     ).copy()
+    sub = sub.sort_values(['sk_pelanggan', 'sk_waktu']).reset_index(drop=True)
     if len(sub) < 4:
         return pd.DataFrame(columns=["k", "wcss", "silhouette"])
 
